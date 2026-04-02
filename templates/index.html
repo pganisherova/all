@@ -1,0 +1,152 @@
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from bs4 import BeautifulSoup
+import httpx
+import re
+
+app = FastAPI()
+
+BASE_URL = "https://uzbeklar.biz"
+
+async def get_html(url: str):
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    async with httpx.AsyncClient(headers=headers) as client:
+        response = await client.get(url, follow_redirects=True)
+        return response.text
+
+# 1. Kinolar ro'yxatini olish funksiyasi
+def parse_movies(html: str):
+    soup = BeautifulSoup(html, "html.parser")
+    movies = []
+    items = soup.find_all("div", class_="short-item")
+    for item in items:
+        try:
+            title_tag = item.find("a", class_="short-title")
+            img_tag = item.find("img")
+            quality = item.find("div", class_="short-quality")
+            
+            movies.append({
+                "title": title_tag.text.strip(),
+                "url": title_tag['href'],
+                "image": BASE_URL + img_tag['src'] if img_tag['src'].startswith('/') else img_tag['src'],
+                "quality": quality.text.strip() if quality else "HD"
+            })
+        except: continue
+    return movies
+
+# 2. Pleyer linkini olish funksiyasi
+async def get_player_link(movie_url: str):
+    html = await get_html(movie_url)
+    soup = BeautifulSoup(html, "html.parser")
+    # Iframe yoki video pleyerni qidirish
+    iframe = soup.find("iframe")
+    if iframe:
+        src = iframe.get("src")
+        return "https:" + src if src.startswith("//") else src
+    return None
+
+# API: Kinolar ro'yxati
+@app.get("/api/movies")
+async def api_movies():
+    html = await get_html(BASE_URL)
+    return parse_movies(html)
+
+# API: Video link
+@app.get("/api/watch")
+async def api_watch(url: str):
+    link = await get_player_link(url)
+    return {"video_url": link}
+
+# ASOSIY SAHIFA (HTML/CSS/JS)
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return """
+    <!DOCTYPE html>
+    <html lang="uz">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>AllCinema - Kinolar</title>
+        <script src="https://cdn.tailwindcss.com"></script>
+        <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;800&display=swap" rel="stylesheet">
+        <style>
+            body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #0f172a; color: white; }
+            .movie-card:hover { transform: scale(1.05); transition: 0.3s; }
+            .glass { background: rgba(30, 41, 59, 0.7); backdrop-filter: blur(10px); }
+        </style>
+    </head>
+    <body class="p-6">
+        <header class="max-w-6xl mx-auto mb-10 flex justify-between items-center">
+            <h1 class="text-3xl font-extrabold text-blue-500">AllCinema<span class="text-white">.uz</span></h1>
+            <div class="text-sm text-gray-400">Bepul kinolar platformasi</div>
+        </header>
+
+        <div id="player-container" class="max-w-4xl mx-auto mb-12 hidden">
+            <div class="glass p-4 rounded-2xl border border-gray-700 shadow-2xl">
+                <div class="flex justify-between items-center mb-4">
+                    <h2 id="current-title" class="text-xl font-semibold">Kino ko'rilmoqda...</h2>
+                    <button onclick="closePlayer()" class="text-red-400 font-bold px-3 py-1 hover:bg-red-900/20 rounded">Yopish ✕</button>
+                </div>
+                <div class="aspect-video w-full bg-black rounded-xl overflow-hidden">
+                    <iframe id="video-iframe" src="" class="w-full h-full" frameborder="0" allowfullscreen></iframe>
+                </div>
+            </div>
+        </div>
+
+        <div id="movies-grid" class="max-w-6xl mx-auto grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-6">
+            <p class="col-span-full text-center">Kinolar yuklanmoqda...</p>
+        </div>
+
+        <script>
+            async function loadMovies() {
+                const res = await fetch('/api/movies');
+                const movies = await res.json();
+                const grid = document.getElementById('movies-grid');
+                grid.innerHTML = '';
+
+                movies.forEach(movie => {
+                    grid.innerHTML += `
+                        <div class="movie-card glass rounded-xl overflow-hidden cursor-pointer border border-gray-800" 
+                             onclick="watchMovie('${movie.url}', '${movie.title}')">
+                            <div class="relative h-64">
+                                <img src="${movie.image}" class="w-full h-full object-cover">
+                                <span class="absolute top-2 left-2 bg-blue-600 text-[10px] px-2 py-1 rounded font-bold">${movie.quality}</span>
+                            </div>
+                            <div class="p-3">
+                                <h3 class="text-sm font-semibold truncate">${movie.title}</h3>
+                            </div>
+                        </div>
+                    `;
+                });
+            }
+
+            async function watchMovie(url, title) {
+                const container = document.getElementById('player-container');
+                const iframe = document.getElementById('video-iframe');
+                const titleLabel = document.getElementById('current-title');
+                
+                titleLabel.innerText = "Yuklanmoqda...";
+                container.classList.remove('hidden');
+                window.scrollTo({top: 0, behavior: 'smooth'});
+
+                const res = await fetch(`/api/watch?url=${encodeURIComponent(url)}`);
+                const data = await res.json();
+                
+                if (data.video_url) {
+                    iframe.src = data.video_url;
+                    titleLabel.innerText = title;
+                } else {
+                    alert("Video topilmadi!");
+                }
+            }
+
+            function closePlayer() {
+                document.getElementById('player-container').classList.add('hidden');
+                document.getElementById('video-iframe').src = '';
+            }
+
+            loadMovies();
+        </script>
+    </body>
+    </html>
+    """
